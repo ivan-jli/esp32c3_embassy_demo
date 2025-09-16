@@ -6,35 +6,22 @@
     holding buffers for the duration of a data transfer."
 )]
 
-// use core::time::Duration;
-
-use defmt::info;
+use defmt::{debug, info};
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Instant, Timer}; //ThreadModeRawMutex;
-                                              // use esp32c3_embassy::{AnyPin};
-use esp_hal::gpio::{
-    // AnyPin, DriveMode::PushPull, Input, InputConfig, Io, Pin,
-    self,
-    Input,
-    InputConfig,
-    Level,
-    Output,
-    OutputConfig,
-    Pull,
-};
+use embassy_time::{Duration, Instant, Timer};
+use esp_hal::gpio::{self, Input, InputConfig, Level, Output, OutputConfig, Pull};
 
 use esp_hal::timer::systimer::SystemTimer;
 use esp_hal::{
     clock::CpuClock,
     ram,
-    rtc_cntl::sleep::{self as sleep, RtcioWakeupSource, WakeupLevel},
+    rtc_cntl::sleep::{RtcioWakeupSource, WakeupLevel},
 };
 
-use {esp_backtrace as _, esp_println as _};
-// use self::cell::SyncUnsafeCell;
 use esp32c3_embassy::cell::*;
+use {esp_backtrace as _, esp_println as _};
 
 use esp_hal::rtc_cntl::Rtc;
 
@@ -62,7 +49,6 @@ static INPUT1: InputType = Mutex::new(None); // Movement / accelerometer input
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) -> ! {
     let _ = spawner;
-    let mut esp_hal_delay = esp_hal::delay::Delay::new();
     let boot_ts = Instant::now();
     // config and peripherals
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -76,28 +62,24 @@ async fn main(spawner: Spawner) -> ! {
     let ic = InputConfig::default().with_pull(Pull::Up);
     let p3_in = Input::new(pin3, ic);
     let p4_in = Input::new(pin4.reborrow(), ic);
-    // esp_hal_delay.delay_millis(100 as u32); // BUG? putting a delay here in order to stabilize the GPIO voltage to high level (because of the pull-up),
-    // doesn't help: GPIO3 is always read as Low after reset.
-    let pin3_state;
-    let pin4_state;
-
-    {
-        *(LED1.lock().await) = Some(led1);
-        *(LED2.lock().await) = Some(led2);
-        *(INPUT1.lock().await) = Some(p3_in);
-    }
+    // esp_hal_delay.delay_millis(100 as u32);
+    let pin3_asserted;
+    let pin4_asserted;
+    *(LED1.lock().await) = Some(led1);
+    *(LED2.lock().await) = Some(led2);
+    *(INPUT1.lock().await) = Some(p3_in);
 
     {
         let input_1 = INPUT1.lock().await;
-        if input_1.as_ref().unwrap().is_high() {
-            pin3_state = true;
+        if input_1.as_ref().unwrap().is_low() {
+            pin3_asserted = true;
         } else {
-            pin3_state = false;
+            pin3_asserted = false;
         }
-        if p4_in.is_high() {
-            pin4_state = true;
+        if p4_in.is_low() {
+            pin4_asserted = true;
         } else {
-            pin4_state = false;
+            pin4_asserted = false;
         }
     }
 
@@ -114,40 +96,29 @@ async fn main(spawner: Spawner) -> ! {
     let boot_count: Option<&'static mut _> = unsafe { BOOT_COUNT.get().as_mut() };
     let boot_count: &'static mut _ = unsafe { boot_count.unwrap_unchecked() };
     *boot_count += 1;
-    if *boot_count <= 1 {
-        // Timer::after(Duration::from_millis(3000)).await;
-        // rtc.sleep_deep(&[
-        //     // &_timer_wakeup_source,
-        //     &rtcio,
-        // ]);
-    }
-    info!("Current boot count = {}", boot_count);
+    info!("This is boot #{}", boot_count);
 
     let mut onboard_led = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
 
     onboard_led.set_high();
-    Timer::after(Duration::from_millis(100)).await;
+    Timer::after(Duration::from_millis(10)).await;
     onboard_led.set_low();
-    Timer::after(Duration::from_millis(100)).await;
 
-    if pin3_state {
-        if false { // BUG? When 'true', the system works as expected. 
-                   // when 'false', LED2 lights never when INPUT2 is asserted
-                   // instead, it lights if, while awake, INPUT1 is asserted
-            spawner.spawn(blink_n_times(&LED1, 2, 500)).unwrap();
-        } else {
-            spawner
-                .spawn(indicate_10s_movement(&LED1, &INPUT1))
-                .unwrap();
-        }
-    }
-    if pin4_state {
-        spawner.spawn(blink_n_times(&LED2, 2, 500)).unwrap();
-    }
-    // loop {}
+    embassy_futures::join::join(
+        async {
+            if pin3_asserted {
+                // blink_n_times(&LED1, 2, 500).await
+                indicate_5s_movement(&LED1, &INPUT1, boot_ts).await
+            }
+        },
+        async {
+            if pin4_asserted {
+                blink_n_times(&LED2, 4, 500).await
+            }
+        },
+    )
+    .await;
 
-    Timer::after(Duration::from_millis(5000)).await;
-    // let pin3_stolen = pin3.steal();
     let mut pin3_stolen = unsafe { esp_hal::peripherals::GPIO3::steal() };
 
     let wakeup_pins: &mut [(&mut dyn gpio::RtcPinWithResistors, WakeupLevel)] = &mut [
@@ -159,20 +130,20 @@ async fn main(spawner: Spawner) -> ! {
     info!("Entering deep sleep");
     let mut rtc = Rtc::new(peripherals.LPWR);
     onboard_led.set_high();
-    Timer::after(Duration::from_millis(10)).await;
+    // keep the last delay for easier MCU flashing
+    Timer::after(Duration::from_millis(1500)).await;
     onboard_led.set_low();
-    Timer::after(Duration::from_millis(10)).await;
     rtc.sleep_deep(&[
         // &_timer_wakeup_source,
         &rtcio,
     ]);
 }
 
-#[embassy_executor::task(pool_size = 2)]
+// #[embassy_executor::task(pool_size = 2)]
 async fn blink_n_times(led: &'static LedType, count: usize, period: usize) {
-    let mut led_unlocked = led.lock().await; // todo rename to 'locked'
+    let mut led_locked = led.lock().await;
     for _i in 0..count {
-        if let Some(pin_ref) = led_unlocked.as_mut() {
+        if let Some(pin_ref) = led_locked.as_mut() {
             pin_ref.set_high();
             Timer::after(Duration::from_millis(period as u64)).await;
             pin_ref.set_low();
@@ -181,18 +152,46 @@ async fn blink_n_times(led: &'static LedType, count: usize, period: usize) {
     }
 }
 
-#[embassy_executor::task]
-async fn indicate_10s_movement(led: &'static LedType, in_pin: &'static InputType) {
-    let mut input_1 = in_pin.lock().await;
-    let input_1_ref = input_1.as_mut().unwrap();
-    let mut led_locked = led.lock().await;
-    let led_locked_ref = led_locked.as_mut().unwrap();
+// #[embassy_executor::task]
+// assuming the accelerometer asserts its Interrupt pin on each movement
+async fn indicate_5s_movement(
+    led: &'static LedType,
+    in_pin: &'static InputType,
+    start_ts: Instant,
+) {
+    let mut input1 = in_pin.lock().await;
+    let input1 = input1.as_mut().unwrap();
+    let mut led = led.lock().await;
+    let led = led.as_mut().unwrap();
+    let mut rising_edge_counter = 0;
 
     loop {
-        input_1_ref.wait_for_rising_edge().await;
-        led_locked_ref.set_high();
-        Timer::after(Duration::from_millis(200)).await;
-        led_locked_ref.set_low();
-        Timer::after(Duration::from_millis(200)).await;
+        let mut rising_edge_detected = false;
+        embassy_futures::select::select(
+            async {
+                input1.wait_for_rising_edge().await;
+                rising_edge_detected = true;
+                rising_edge_counter += 1;
+            },
+            async {
+                Timer::after(Duration::from_secs(10)).await; //timeout
+            },
+        )
+        .await;
+        if rising_edge_detected {
+            if rising_edge_counter > 2
+                && Instant::now() - start_ts > embassy_time::Duration::from_secs(5)
+            {
+                for _i in 0..2 {
+                    led.set_high();
+                    Timer::after(Duration::from_millis(200)).await;
+                    led.set_low();
+                    Timer::after(Duration::from_millis(200)).await;
+                }
+                break; // indication sequence completed
+            }
+        } else {
+            break; // timeout
+        }
     }
 }
